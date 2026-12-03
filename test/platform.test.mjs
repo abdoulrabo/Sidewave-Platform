@@ -7,12 +7,10 @@ import test, { after, before } from 'node:test';
 import { MongoClient } from 'mongodb';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
 import sharp from 'sharp';
-import Stripe from 'stripe';
+import { seedDemoData } from '../scripts/seed-demo.mjs';
 import { createApp } from '../server.mjs';
-import { canPlay, plans, tracks } from '../dist/content.js';
 
 const externalUri = process.env.MONGODB_TEST_URI;
-const range = { Range: 'bytes=0-255' };
 const password = 'fixture-passphrase-only-2026';
 let testMongo;
 
@@ -21,7 +19,7 @@ before(async () => {
 });
 after(async () => { await testMongo?.stop(); });
 
-async function serverFor(t, stripeConfig) {
+async function serverFor(t) {
   const uri = externalUri || testMongo.getUri();
   const database = 'sidewave_test_' + randomUUID().replaceAll('-', '');
   const temporary = createServer().listen(0, '127.0.0.1');
@@ -29,7 +27,7 @@ async function serverFor(t, stripeConfig) {
   const port = temporary.address().port;
   await new Promise(resolve => temporary.close(resolve));
   const origin = 'http://127.0.0.1:' + port;
-  const app = await createApp({ mongoUri: uri, database, appOrigin: origin, stripeConfig });
+  const app = await createApp({ mongoUri: uri, database, appOrigin: origin });
   const mongo = new MongoClient(uri);
   t.after(async () => {
     await app.close();
@@ -64,24 +62,53 @@ function asUser(browser, response) {
   return browser(cookie.split(';')[0]);
 }
 
-test('the three tiers and audio entitlements use the product catalog', () => {
-  assert.deepEqual(plans.map(plan => plan.id), ['free', 'plus', 'studio']);
-  assert.equal(canPlay(null, tracks[0]), true);
-  assert.equal(canPlay({ plan: 'free', unlocked: [] }, tracks[1]), false);
-  assert.equal(canPlay({ plan: 'plus', unlocked: [] }, tracks[1]), true);
-  assert.equal(canPlay({ plan: 'free', unlocked: [tracks[1].id] }, tracks[1]), true);
+test('the website is branded picturegrame and only exposes photo-social controls', async t => {
+  const { browser } = await serverFor(t);
+  const guest = browser();
+  const page = await (await guest('/')).text();
+  const app = await (await guest('/app.js')).text();
+  const content = await (await guest('/content.js')).text();
+  const favicon = await (await guest('/favicon.svg')).text();
+  assert.match(page, /<title>picturegrame/);
+  assert.match(page, /rel="icon" href="\/favicon\.svg"/);
+  assert.match(page, /Made by abdoul/);
+  assert.doesNotMatch(page, /<audio|id="player"|Sidewave —/i);
+  assert.doesNotMatch(app, /Lowline|membership|play track|audio|listening history|Sidewave/i);
+  assert.doesNotMatch(content, /music|tracks|billing/i);
+  assert.match(favicon, /#1769aa/);
+  assert.match(favicon, /#ff765e/);
 });
 
-test('signed-in users share real posts and photos with approved connections', async t => {
+test('local demo seed creates reusable accounts, photos, and connections', async t => {
+  const { browser, db } = await serverFor(t);
+  const totals = await seedDemoData(db);
+  assert.deepEqual(totals, { accounts: 120, photos: 360, connections: 360 });
+  assert.equal(await db.collection('accounts').countDocuments({ demoSeed: true }), 120);
+  assert.equal(await db.collection('entries').countDocuments({ demoSeed: true }), 360);
+  assert.equal(await db.collection('connections').countDocuments({ demoSeed: true }), 360);
+  assert.deepEqual(await seedDemoData(db), totals);
+  assert.equal(await db.collection('accounts').countDocuments({ demoSeed: true }), 120);
+  assert.equal(await db.collection('entries').countDocuments({ demoSeed: true }), 360);
+  assert.equal(await db.collection('connections').countDocuments({ demoSeed: true }), 360);
+
+  const demo = asUser(browser, await browser()('/api/login', { username: 'demo_001', password: 'demo1234' }));
+  const feed = await (await demo('/api/feed?kind=photo')).json();
+  assert.ok(feed.items.length > 0);
+  assert.ok(feed.items.every(item => item.author.username.startsWith('demo_')));
+  const image = await demo('/api/photo/' + feed.items[0].id);
+  assert.equal(image.headers.get('content-type'), 'image/jpeg');
+  assert.ok((await sharp(Buffer.from(await image.arrayBuffer())).metadata()).width > 0);
+});
+
+test('signed-in users share photos with approved connections', async t => {
   const { browser } = await serverFor(t);
   const guest = browser();
   const author = asUser(browser, await guest('/api/signup', { name: 'Test Author', username: 'test_author', password }));
   const viewer = asUser(browser, await guest('/api/signup', { name: 'Test Viewer', username: 'test_viewer', password }));
   await guest('/api/signup', { name: 'Duplicate', username: 'TEST_AUTHOR', password }, 409);
-  await guest('/api/posts', { text: 'Sign-in boundary' }, 401);
-  await author('/api/posts', { text: 'Origin check' }, 403, { Origin: 'https://example.invalid' });
-
-  const entry = await (await author('/api/posts', { text: 'A note to the community.' }, 201)).json();
+  await guest('/api/posts', {}, 401);
+  await author('/api/posts', {}, 404);
+  await author('/api/posts', {}, 403, { Origin: 'https://example.invalid' });
   const added = new FormData();
   added.append('photo', new Blob([await readFile(new URL('../dist/media/lake.jpg', import.meta.url))], { type: 'image/jpeg' }), 'lake.jpg');
   added.append('caption', 'Lakeside');
@@ -89,11 +116,9 @@ test('signed-in users share real posts and photos with approved connections', as
   const original = await guest('/api/photo/' + photo.id);
   assert.equal(original.headers.get('content-type'), 'image/jpeg');
   assert.equal((await sharp(Buffer.from(await original.arrayBuffer())).metadata()).exif, undefined);
-  assert.equal((await (await guest('/api/feed?kind=post')).json()).items[0].id, entry.id);
-
   await author('/api/settings', { name: 'Test Author', bio: 'A private profile bio.', visibility: 'private' });
   assert.equal((await (await viewer('/api/member/test_author')).json()).member.bio, null);
-  assert.deepEqual((await (await viewer('/api/feed?kind=post')).json()).items, []);
+  assert.deepEqual((await (await viewer('/api/feed?kind=photo')).json()).items, []);
   await viewer('/api/photo/' + photo.id, undefined, 404);
   await viewer('/api/connect', { username: 'test_author', action: 'request' });
   await guest('/api/photo/' + photo.id, undefined, 404);
@@ -110,69 +135,10 @@ test('signed-in users share real posts and photos with approved connections', as
   await author('/api/remove', { id: photo.id });
   await author('/api/photo/' + photo.id, undefined, 404);
 
-  const preview = await guest('/api/audio/night-transit', undefined, 206, range);
-  assert.equal((await preview.arrayBuffer()).byteLength, 256);
-  await viewer('/api/audio/night-transit?version=full', undefined, 403);
-  await viewer('/api/flags', { id: 'listeningHistory', enabled: true }, 403);
   await author('/api/logout', {});
   assert.equal((await (await author('/api/session')).json()).account, null);
   const returned = asUser(browser, await guest('/api/login', { username: 'test_author', password }));
   assert.equal((await (await returned('/api/member/test_author')).json()).member.own, true);
-  await returned('/api/checkout', { id: 'credits25' }, 503);
-});
-
-test('signed billing events reconcile once and a credit unlock survives a plan cancellation', async t => {
-  const sdk = new Stripe('sk_test_fixture_value');
-  const secret = 'whsec_fixture_value';
-  const prices = { credits25: 'price_pack25', credits100: 'price_pack100', credits250: 'price_pack250', plus: 'price_plus', studio: 'price_studio' };
-  const customer = 'cus_fixture';
-  const checkoutId = 'cs_test_fixture';
-  let checkout;
-  let subscriptions = [];
-  const stripe = {
-    webhooks: sdk.webhooks,
-    customers: { create: async () => ({ id: customer }) },
-    prices: { retrieve: async () => ({ active: true, currency: 'usd', unit_amount: 300, type: 'one_time' }) },
-    subscriptions: { list: () => ({ data: subscriptions, async *[Symbol.asyncIterator]() { yield* subscriptions; } }) },
-    checkout: { sessions: {
-      create: async input => {
-        assert.deepEqual(input.line_items, [{ price: prices.credits25, quantity: 1 }]);
-        checkout = { ...input, id: checkoutId, status: 'complete', payment_status: 'paid', amount_total: 300, currency: 'usd' };
-        return { ...checkout, url: 'https://checkout.stripe.com/c/pay/cs_test_fixture' };
-      },
-      retrieve: async () => checkout,
-      listLineItems: async () => ({ data: [{ price: { id: prices.credits25 }, quantity: 1 }], has_more: false })
-    } }
-  };
-  const { browser } = await serverFor(t, { stripe, secret, prices });
-  const guest = browser();
-  const buyer = asUser(browser, await guest('/api/signup', { name: 'Test Buyer', username: 'test_buyer', password }));
-  await buyer('/api/checkout', { id: 'credits25', requestId: randomUUID() });
-  const payment = { id: 'evt_fixture', type: 'checkout.session.completed', data: { object: checkout } };
-  function signed(event) {
-    const json = JSON.stringify(event);
-    const signature = sdk.webhooks.generateTestHeaderString({ payload: json, secret });
-    return guest('/api/stripe/webhook', json, 200, { 'Stripe-Signature': signature, 'Content-Type': 'application/json' });
-  }
-  await guest('/api/stripe/webhook', JSON.stringify(payment), 400, { 'Stripe-Signature': 'invalid' });
-  await Promise.all([signed(payment), signed(payment)]);
-  const receipts = (await (await buyer('/api/receipts')).json()).receipts;
-  assert.equal(receipts.length, 1);
-  assert.equal(receipts[0].credits, 25);
-
-  const event = { id: 'evt_fixture_subscription', type: 'customer.subscription.updated', data: { object: { customer } } };
-  subscriptions = [{ status: 'active', items: { data: [{ price: { id: prices.plus }, current_period_end: Math.floor(Date.now() / 1000) + 3600 }] } }];
-  await signed(event);
-  assert.equal((await (await buyer('/api/session')).json()).account.plan, 'plus');
-  await buyer('/api/flags', { id: 'listeningHistory', enabled: true });
-  await buyer('/api/listened', { id: 'glass-horizon' });
-  assert.equal((await (await buyer('/api/session')).json()).account.history[0].id, 'glass-horizon');
-  await buyer('/api/audio/glass-horizon?version=full', undefined, 206, range);
-
-  subscriptions = [];
-  await signed({ ...event, type: 'customer.subscription.deleted' });
-  await buyer('/api/audio/glass-horizon?version=full', undefined, 403);
-  const purchases = await Promise.all([buyer('/api/unlock', { id: 'glass-horizon' }), buyer('/api/unlock', { id: 'glass-horizon' })]);
-  for (const result of purchases) assert.equal((await result.json()).account.credits, 15);
-  await buyer('/api/audio/glass-horizon?version=full', undefined, 206, range);
+  await returned('/api/audio/night-transit', undefined, 404);
+  await returned('/api/checkout', { id: 'credits25' }, 404);
 });

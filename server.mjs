@@ -6,8 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { MongoClient } from 'mongodb';
 import sharp from 'sharp';
-import { canPlay, collection, eligible, features, tracks } from './dist/content.js';
-import { billingFromEnv, makeBilling } from './billing.mjs';
+import { collection } from './dist/content.js';
 
 const derive = promisify(scrypt);
 const passwordOptions = { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
@@ -17,9 +16,10 @@ const sessionLife = 7 * 86400;
 const usernamePattern = /^[a-z0-9][a-z0-9_-]{2,23}$/;
 const uidPattern = /^[a-f0-9-]{36}$/;
 const photoLimit = 5 * 1024 * 1024;
-const mime = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', jpg: 'image/jpeg', mp3: 'audio/mpeg' };
+const mime = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', jpg: 'image/jpeg', svg: 'image/svg+xml' };
 const staticPaths = new Map([['/', 'index.html'], ['/style.css', 'style.css'], ['/app.js', 'app.js'], ['/content.js', 'content.js']]);
-for (const id of ['lake', 'shore', 'ridge', 'dawn', 'night']) staticPaths.set('/media/' + id + '.jpg', 'media/' + id + '.jpg');
+staticPaths.set('/favicon.svg', 'favicon.svg');
+for (const id of ['lake', 'shore', 'ridge']) staticPaths.set('/media/' + id + '.jpg', 'media/' + id + '.jpg');
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -38,7 +38,7 @@ function setSecurityHeaders(res, https) {
 }
 
 function checkOrigin(req, origin) {
-  if (req.headers.origin !== origin) throw new HttpError(403, 'Start this action from Sidewave.');
+  if (req.headers.origin !== origin) throw new HttpError(403, 'Start this action from picturegrame.');
 }
 
 async function bodyBytes(req, maximum) {
@@ -86,12 +86,9 @@ function limitRequests() {
 }
 
 const digest = token => createHash('sha256').update(token).digest('hex');
-const planFor = account => account.activeUntil instanceof Date && account.activeUntil > new Date() ? account.plan : 'free';
 const serialize = account => ({
   username: account.username, name: account.name, bio: account.bio, visibility: account.visibility,
-  plan: planFor(account), credits: account.credits, flags: account.flags,
-  unlocked: account.unlocked, favorites: account.favorites, history: account.history,
-  billingProfile: Boolean(account.stripeCustomer)
+  favorites: account.favorites
 });
 
 function stringField(input, maximum) {
@@ -110,19 +107,7 @@ function pageCursor(params) {
 
 function sendBytes(req, res, bytes, type, cache = 'no-cache') {
   const headers = { 'Content-Type': type, 'Cache-Control': cache };
-  const requestedRange = type === 'audio/mpeg' && req.headers.range;
-  if (requestedRange) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(requestedRange);
-    const start = match?.[1] ? Number(match[1]) : Math.max(0, bytes.length - Number(match?.[2]));
-    const end = match?.[1] && match[2] ? Math.min(Number(match[2]), bytes.length - 1) : bytes.length - 1;
-    if (!match || !Number.isSafeInteger(start) || start < 0 || start > end) {
-      res.writeHead(416, { ...headers, 'Content-Range': 'bytes */' + bytes.length });
-      return res.end();
-    }
-    res.writeHead(206, { ...headers, 'Accept-Ranges': 'bytes', 'Content-Range': 'bytes ' + start + '-' + end + '/' + bytes.length, 'Content-Length': end - start + 1 });
-    return res.end(req.method === 'HEAD' ? undefined : bytes.subarray(start, end + 1));
-  }
-  res.writeHead(200, { ...headers, 'Content-Length': bytes.length, ...(type === 'audio/mpeg' ? { 'Accept-Ranges': 'bytes' } : {}) });
+  res.writeHead(200, { ...headers, 'Content-Length': bytes.length });
   res.end(req.method === 'HEAD' ? undefined : bytes);
 }
 
@@ -141,8 +126,8 @@ async function normalizePhoto(file, size) {
   }
 }
 
-export async function createApp({ mongoUri, database = 'sidewave', appOrigin = 'http://localhost:3000', stripeConfig = null }) {
-  if (!mongoUri) throw new Error('Set MONGODB_URI before starting Sidewave.');
+export async function createApp({ mongoUri, database = 'sidewave', appOrigin = 'http://localhost:3000' }) {
+  if (!mongoUri) throw new Error('Set MONGODB_URI before starting picturegrame.');
   const origin = new URL(appOrigin).origin;
   const https = origin.startsWith('https:');
   if (!https && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname)) throw new Error('Use HTTPS for a deployed APP_ORIGIN.');
@@ -152,27 +137,19 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
   const sessions = db.collection('sessions');
   const entries = db.collection('entries');
   const relations = db.collection('connections');
-  const orders = db.collection('credit_orders');
 
   try {
     await client.connect();
-    if (stripeConfig) {
-      const topology = await db.admin().command({ hello: 1 });
-      if (!topology.setName && topology.msg !== 'isdbgrid') throw new Error('Stripe fulfillment requires a MongoDB replica set or Atlas.');
-    }
     await Promise.all([
       accounts.createIndex({ username: 1 }, { unique: true }),
-      accounts.createIndex({ stripeCustomer: 1 }, { unique: true, sparse: true }),
       sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
       entries.createIndex({ kind: 1, createdAt: -1, _id: -1 }),
       entries.createIndex({ authorId: 1, kind: 1, createdAt: -1, _id: -1 }),
       relations.createIndex({ ownerId: 1, viewerId: 1 }, { unique: true }),
-      relations.createIndex({ viewerId: 1, status: 1 }),
-      orders.createIndex({ accountId: 1, createdAt: -1 })
+      relations.createIndex({ viewerId: 1, status: 1 })
     ]);
   } catch (error) { await client.close(); throw error; }
 
-  const billing = makeBilling({ config: stripeConfig, client, accounts, orders, origin, HttpError });
   const rate = limitRequests();
   const cookieName = https ? '__Host-sidewave' : 'sidewave';
   const cookie = (token, maxAge) => cookieName + '=' + token + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + maxAge + (https ? '; Secure' : '');
@@ -208,8 +185,7 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
         if (name.length < 2 || password.length < 12) throw new HttpError(400, 'Enter a display name and a password of at least 12 characters.');
         const salt = randomBytes(16).toString('hex');
         const hash = (await derive(password, salt, 64, passwordOptions)).toString('hex');
-        const account = { _id: randomUUID(), username, name, salt, hash, bio: '', visibility: 'public', plan: 'free',
-          credits: 0, unlocked: [], favorites: [], history: [], flags: { listeningHistory: false, highResolution: false } };
+        const account = { _id: randomUUID(), username, name, salt, hash, bio: '', visibility: 'public', favorites: [] };
         try { await accounts.insertOne(account); } catch (error) {
           if (error.code === 11000) throw new HttpError(409, 'That username is already in use.');
           throw error;
@@ -245,8 +221,8 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
   }
 
   async function feed(params, viewer) {
-    const kind = params.get('kind') ?? 'post';
-    if (!['post', 'photo'].includes(kind)) throw new HttpError(400, 'Choose posts or photos.');
+    const kind = params.get('kind') ?? 'photo';
+    if (kind !== 'photo') throw new HttpError(400, 'Choose photos.');
     const match = { kind, ...pageCursor(params) };
     if (params.has('member')) match.authorId = (await authorFor(params.get('member')))._id;
     if (params.has('saved')) {
@@ -292,8 +268,7 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
       const file = form.get('photo');
       if (!(file instanceof File) || !file.size || file.size > photoLimit) throw new HttpError(400, 'Upload one image, up to 5 MB.');
       const text = stringField(form.get('caption') ?? '', 280);
-      const size = eligible(planFor(account), 'studio') && account.flags.highResolution ? 1800 : 1200;
-      const { data, info } = await normalizePhoto(file, size);
+      const { data, info } = await normalizePhoto(file, 1200);
       const id = randomUUID();
       await entries.insertOne({ _id: id, authorId: account._id, kind: 'photo', text, createdAt: new Date(), width: info.width, height: info.height, image: data });
       return respond(res, 201, { id });
@@ -310,15 +285,11 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
       return sendBytes(req, res, await readFile(new URL('./dist/' + file, import.meta.url)), mime[file.split('.').at(-1)]);
     }
     if (!path.startsWith('/api/') || (!read && req.method !== 'POST')) throw new HttpError(404, 'Page not found.');
-    if (path === '/api/stripe/webhook' && req.method === 'POST' && billing) {
-      await billing.webhook(await bodyBytes(req, 262_144), req.headers['stripe-signature']);
-      return respond(res, 200, { received: true });
-    }
     if (req.method === 'POST' && ['/api/signup', '/api/login'].includes(path)) return authenticate(req, res, path);
 
     const session = await currentSession(req);
     const account = session && await accounts.findOne({ _id: session.accountId }, { projection: { salt: 0, hash: 0 } });
-    if (read && path === '/api/session') return respond(res, 200, { account: account ? serialize(account) : null, payments: Boolean(billing) });
+    if (read && path === '/api/session') return respond(res, 200, { account: account ? serialize(account) : null });
     if (read && path === '/api/feed') return respond(res, 200, await feed(url.searchParams, account));
     if (read && path === '/api/members') {
       const query = (url.searchParams.get('q') ?? '').trim().toLowerCase();
@@ -344,16 +315,6 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
       if (!item) throw new HttpError(404, 'Photo unavailable.');
       return sendBytes(req, res, item.image, 'image/jpeg', 'private, no-store');
     }
-    if (read && path.startsWith('/api/audio/')) {
-      const track = tracks.find(item => item.id === path.slice('/api/audio/'.length));
-      if (!track) throw new HttpError(404, 'Track unavailable.');
-      const full = url.searchParams.get('version') === 'full';
-      if (full && !canPlay(account ? serialize(account) : null, track)) throw new HttpError(403, 'Unlock the track or join Plus to listen.');
-      const recording = track.credits === 0 ? './dist/media/afterglow.mp3'
-        : full ? './private-media/' + track.id + '.mp3' : './dist/media/' + track.id + '-preview.mp3';
-      return sendBytes(req, res, await readFile(new URL(recording, import.meta.url)), 'audio/mpeg', 'private, no-store');
-    }
-
     if (!account) throw new HttpError(401, 'Sign in to continue.');
     const ownerId = account._id;
     if (read && path === '/api/connections') {
@@ -364,12 +325,6 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
       ]).toArray();
       return respond(res, 200, { connections: incoming.map(item => ({ username: item.person.username, name: item.person.name, status: item.status })) });
     }
-    if (read && path === '/api/receipts') {
-      const receipts = await orders.find({ accountId: ownerId }, { projection: { _id: 0, credits: 1, total: 1, currency: 1, createdAt: 1 } })
-        .sort({ createdAt: -1 }).limit(20).toArray();
-      return respond(res, 200, { receipts });
-    }
-
     if (req.method !== 'POST') throw new HttpError(404, 'Page not found.');
     checkOrigin(req, origin);
     if (path === '/api/photos') return uploadPhoto(req, res, account);
@@ -384,22 +339,6 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
         const bio = stringField(body.bio, 160);
         if (name.length < 2 || !['public', 'private'].includes(body.visibility)) throw new HttpError(400, 'Enter a name and visibility setting.');
         return writeAccount(res, ownerId, { $set: { name, bio, visibility: body.visibility } });
-      }
-      case '/api/flags': {
-        const feature = features.find(item => item.id === body.id);
-        if (!feature || typeof body.enabled !== 'boolean') throw new HttpError(400, 'Choose an available feature.');
-        if (body.enabled && !eligible(planFor(account), feature.plan)) throw new HttpError(403, 'Upgrade your plan to turn on this feature.');
-        const patch = { ['flags.' + feature.id]: body.enabled };
-        if (feature.id === 'listeningHistory' && !body.enabled) patch.history = [];
-        return writeAccount(res, ownerId, { $set: patch });
-      }
-      case '/api/posts': {
-        rate('post:' + ownerId, 12);
-        const text = stringField(body.text, 500);
-        if (!text) throw new HttpError(400, 'Write something before publishing.');
-        const id = randomUUID();
-        await entries.insertOne({ _id: id, authorId: ownerId, kind: 'post', text, createdAt: new Date() });
-        return respond(res, 201, { id });
       }
       case '/api/remove': {
         if (typeof body.id !== 'string' || !uidPattern.test(body.id)) throw new HttpError(404, 'Item not found.');
@@ -442,30 +381,6 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
         }
         return writeAccount(res, ownerId, { $pull: { favorites: id } });
       }
-      case '/api/unlock': {
-        const track = tracks.find(item => item.id === body.id && item.credits > 0);
-        if (!track) throw new HttpError(404, 'Track unavailable.');
-        if (canPlay(serialize(account), track)) return respond(res, 200, { account: serialize(account) });
-        const updated = await accounts.findOneAndUpdate({ _id: ownerId, credits: { $gte: track.credits }, unlocked: { $ne: track.id } },
-          { $inc: { credits: -track.credits }, $addToSet: { unlocked: track.id } }, { returnDocument: 'after' });
-        const latest = updated ?? await accounts.findOne({ _id: ownerId });
-        if (!canPlay(serialize(latest), track)) throw new HttpError(409, 'You need more credits to unlock this track.');
-        return respond(res, 200, { account: serialize(latest) });
-      }
-      case '/api/listened': {
-        const track = tracks.find(item => item.id === body.id);
-        if (!track || !eligible(planFor(account), 'plus') || !account.flags.listeningHistory) return respond(res, 200, { account: serialize(account) });
-        const updated = await accounts.findOneAndUpdate({ _id: ownerId, 'flags.listeningHistory': true, activeUntil: { $gt: new Date() } },
-          { $push: { history: { $each: [{ id: track.id, at: new Date() }], $position: 0, $slice: 30 } } }, { returnDocument: 'after' });
-        return respond(res, 200, { account: serialize(updated ?? await accounts.findOne({ _id: ownerId })) });
-      }
-      case '/api/checkout':
-      case '/api/portal': {
-        if (!billing) throw new HttpError(503, 'Payments are currently unavailable.');
-        rate('billing:' + ownerId, 8);
-        const url = path === '/api/checkout' ? await billing.openCheckout(account, body.id, body.requestId) : await billing.openPortal(account);
-        return respond(res, 200, { url });
-      }
       default: throw new HttpError(404, 'Page not found.');
     }
   }
@@ -486,7 +401,6 @@ export async function createApp({ mongoUri, database = 'sidewave', appOrigin = '
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT ?? 3000);
-  const stripeConfig = billingFromEnv();
   let app;
   let localMongo;
 
@@ -501,7 +415,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     let mongoUri = process.env.MONGODB_URI;
     if (!mongoUri) {
-      if (stripeConfig) throw new Error('Set MONGODB_URI to a MongoDB replica set or Atlas to enable Stripe.');
       const dbPath = fileURLToPath(new URL('./.sidewave-data/', import.meta.url));
       await mkdir(dbPath, { recursive: true, mode: 0o700 });
       const { MongoMemoryServer } = await import('mongodb-memory-server-core');
@@ -511,7 +424,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
 
     app = await createApp({ mongoUri, database: process.env.MONGODB_DATABASE,
-      appOrigin: process.env.APP_ORIGIN ?? 'http://localhost:' + port, stripeConfig });
+      appOrigin: process.env.APP_ORIGIN ?? 'http://localhost:' + port });
     app.server.listen(port, process.env.BIND_HOST ?? '127.0.0.1');
     await once(app.server, 'listening');
   } catch (error) {
@@ -523,10 +436,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
       closing ??= close().catch(error => {
-        console.error('Sidewave shutdown failed:', error.message);
+        console.error('picturegrame shutdown failed:', error.message);
         process.exitCode = 1;
       });
     });
   }
-  console.log('Sidewave is listening on port ' + app.server.address().port);
+  console.log('picturegrame is listening on port ' + app.server.address().port);
 }

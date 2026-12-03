@@ -9,12 +9,12 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
     "test": "node --env-file-if-exists=.env --test",
-    "check": "node --check server.mjs && node --check billing.mjs && node --check dist/app.js && node --check dist/content.js"
+    "check": "node --check server.mjs && node --check dist/app.js && node --check dist/content.js && node --check scripts/seed-demo.mjs",
+    "seed:demo": "node scripts/seed-demo.mjs"
   },
   "dependencies": {
     "mongodb": "^6.21.0",
     "mongodb-memory-server-core": "11.4.0",
-    "sharp": "^0.35.5",
-    "stripe": "^20.0.0"
+    "sharp": "^0.35.5"
   }
 }
